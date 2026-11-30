@@ -384,7 +384,7 @@ describe("share links on the canonical address", () => {
     expect(await res.text()).not.toContain("Title of report");
   });
 
-  it("records an attempt with an expired link, and shows the visitor the sign-in they always got", async () => {
+  it("records an attempt with an expired link, and tells the visitor it expired (410)", async () => {
     const link = await createShareLink(env as any, {
       slug: "report",
       createdBy: OWNER,
@@ -392,10 +392,63 @@ describe("share links on the canonical address", () => {
       expiresAt: "2026-01-02T00:00:00.000Z",
     });
     const res = await onApp(`${await viewerPath("report")}?k=${encodeURIComponent(link.key)}`, NAV);
-    expect(res.status).toBe(302);
-    expect(res.headers.get("location")).toMatch(/^\/shared\/report/);
+    expect(res.status).toBe(410);
+    const html = await res.text();
+    expect(html).toContain("This link has expired");
+    expect(html).toContain("/shared/report?next=");
+    expect(html).toContain('data-request-access="/_access-request/report"');
     const row = await env.DB.prepare("SELECT outcome, link_id FROM artifact_views WHERE slug = 'report'").first<any>();
     expect(row).toMatchObject({ outcome: "link_expired", link_id: link.id });
+  });
+
+  it("says 'turned off' to a returning visitor whose link cookie was revoked", async () => {
+    const link = await createShareLink(env as any, { slug: "report", createdBy: OWNER, now: NOW() });
+    const first = await onApp(`${await viewerPath("report")}?k=${encodeURIComponent(link.key)}`, NAV);
+    const ck = (first.headers.get("set-cookie") ?? "").split(";")[0];
+    await revokeShareLink(env as any, "report", link.id, NOW());
+    const res = await onApp(await viewerPath("report"), { ...NAV, Cookie: ck });
+    expect(res.status).toBe(410);
+    expect(await res.text()).toContain("This link has been turned off");
+  });
+
+  it("keeps the plain sign-in bounce for a wrong secret on a real link id (no existence oracle)", async () => {
+    const link = await createShareLink(env as any, {
+      slug: "report",
+      createdBy: OWNER,
+      now: "2026-01-01T00:00:00.000Z",
+      expiresAt: "2026-01-02T00:00:00.000Z",
+    });
+    const [id] = link.key.split(".");
+    const res = await onApp(`${await viewerPath("report")}?k=${encodeURIComponent(`${id}.not-the-secret`)}`, NAV);
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toMatch(/^\/shared\/report/);
+  });
+
+  it("shows the expired-link page on the legacy /<slug>?k= address too", async () => {
+    const link = await createShareLink(env as any, {
+      slug: "report",
+      createdBy: OWNER,
+      now: "2026-01-01T00:00:00.000Z",
+      expiresAt: "2026-01-02T00:00:00.000Z",
+    });
+    const res = await onApp(`/report?k=${encodeURIComponent(link.key)}`, NAV);
+    expect(res.status).toBe(410);
+    expect(await res.text()).toContain("This link has expired");
+  });
+
+  it("still opens the page for a signed-in owner who clicks their own expired link", async () => {
+    const link = await createShareLink(env as any, {
+      slug: "report",
+      createdBy: OWNER,
+      now: "2026-01-01T00:00:00.000Z",
+      expiresAt: "2026-01-02T00:00:00.000Z",
+    });
+    const res = await onApp(`${await viewerPath("report")}?k=${encodeURIComponent(link.key)}`, {
+      ...NAV,
+      Cookie: await cookie(OWNER),
+    });
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("<iframe");
   });
 });
 

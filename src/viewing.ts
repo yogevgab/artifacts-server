@@ -176,6 +176,8 @@ export async function callerIsInWorkspace(
 export interface PresentedKey {
   /** The raw `?k=` value, if any. */
   queryKey: string | null;
+  /** The raw per-artifact link cookie, if any. */
+  cookieKey?: string | null;
   /** The redeemed link when the key (query or cookie) opens `slug`, else null. */
   viaLink: Awaited<ReturnType<typeof redeemShareLink>>;
 }
@@ -191,27 +193,37 @@ export async function presentedKey(c: AppContext, slug: string): Promise<Present
   const cookieKey = readCookie(c.req.header("Cookie") ?? c.req.header("cookie"), linkCookieName(slug));
   const shareKey = queryKey ?? cookieKey;
   const redeemed = shareKey ? await redeemShareLink(c.env, shareKey, new Date().toISOString()) : null;
-  return { queryKey, viaLink: redeemed && redeemed.slug === slug ? redeemed : null };
+  return { queryKey, cookieKey, viaLink: redeemed && redeemed.slug === slug ? redeemed : null };
 }
 
+export type DeadLinkState = "expired" | "revoked";
+
 /**
- * A browser navigation (or a link-card crawler) presenting a key that no longer
- * works: record it if — and only if — the key really belonged to THIS artifact.
- * Garbage keys write nothing, so this cannot be used to fill the table. What
- * the visitor sees is unchanged. Repeats are deduplicated inside `logView`.
+ * A GET presenting a key (`?k=` or the link cookie) that no longer works.
+ * Returns the link's state if — and only if — the key's full secret matches a
+ * share link of THIS artifact, so callers can tell the visitor "this link
+ * expired" instead of "nothing here". Garbage or foreign keys return null and
+ * keep the old answer, so this is no existence oracle.
+ *
+ * A browser navigation (or link-card crawler) with a dead `?k=` is also
+ * recorded; a dead cookie is not (it would log every revisit). Garbage keys
+ * write nothing, so this cannot be used to fill the table. Repeats are
+ * deduplicated inside `logView`.
  */
-export async function logDeadLinkAttempt(c: AppContext, slug: string, key: PresentedKey): Promise<void> {
-  if (
-    !key.queryKey ||
-    key.viaLink ||
-    c.req.method !== "GET" ||
-    !(c.req.header("Sec-Fetch-Dest") === "document" || isLinkPreviewCrawler(c.req.raw.headers))
-  ) {
-    return;
-  }
+export async function logDeadLinkAttempt(
+  c: AppContext,
+  slug: string,
+  key: PresentedKey
+): Promise<DeadLinkState | null> {
+  const rawKey = key.queryKey ?? key.cookieKey ?? null;
+  if (!rawKey || key.viaLink || c.req.method !== "GET") return null;
   try {
-    const found = await inspectShareLink(c.env, key.queryKey, new Date().toISOString());
-    if (found && found.link.slug === slug && found.state !== "valid") {
+    const found = await inspectShareLink(c.env, rawKey, new Date().toISOString());
+    if (!found || found.link.slug !== slug || found.state === "valid") return null;
+    const shouldLog =
+      !!key.queryKey &&
+      (c.req.header("Sec-Fetch-Dest") === "document" || isLinkPreviewCrawler(c.req.raw.headers));
+    if (shouldLog) {
       const dead = await getArtifact(c.env, slug);
       if (dead) {
         await logLinkEvent(c, dead, "", {
@@ -220,8 +232,10 @@ export async function logDeadLinkAttempt(c: AppContext, slug: string, key: Prese
         });
       }
     }
+    return found.state;
   } catch (e) {
     console.error("link attempt log failed", e instanceof Error ? e.message : String(e));
+    return null;
   }
 }
 

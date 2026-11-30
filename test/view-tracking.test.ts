@@ -227,13 +227,15 @@ describe("link-card previews", () => {
 describe("attempts with a dead link", () => {
   const nav = { "Sec-Fetch-Dest": "document", "User-Agent": IPHONE, "CF-Connecting-IP": "203.0.113.50" };
 
-  it("records 'link_expired' with the link id, and the visitor's experience is unchanged", async () => {
+  it("records 'link_expired' with the link id, and tells the visitor the link expired", async () => {
     const link = await mint({ expiresAt: new Date(Date.now() - DAY).toISOString() });
     const res = await app.request(`${CANON}?k=${link.key}`, { headers: nav }, e());
-    expect(res.status).toBe(302);
-    // Still the sign-in bounce, and the dead key is not carried along.
-    expect(res.headers.get("location")).toMatch(/^\/shared\/report\?next=/);
-    expect(res.headers.get("location")).not.toContain("k%3D");
+    expect(res.status).toBe(410);
+    const html = await res.text();
+    expect(html).toContain("This link has expired");
+    // The sign-in offer is there for grantees, and the dead key is not carried along.
+    expect(html).toMatch(/href="\/shared\/report\?next=/);
+    expect(html).not.toContain(link.key);
     expect(res.headers.get("set-cookie")).toBeNull();
     const r = await rows();
     expect(r).toHaveLength(1);
@@ -489,7 +491,7 @@ describe("before migration 0023 (fail soft)", () => {
       { headers: { "Sec-Fetch-Dest": "document" } },
       e()
     );
-    expect(d.status).toBe(302);
+    expect(d.status).toBe(410); // the "link expired" page, logging failing soft
 
     const p = await app.request(
       `${CANON}?k=${live.key}`,

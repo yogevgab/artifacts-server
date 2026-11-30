@@ -44,7 +44,7 @@ import {
 import type { Identity } from "./auth";
 import { listApiTokens, toPublicToken, type PublicApiToken } from "./tokens";
 import { describeUsers, listUsers, privilegedEmails } from "./users";
-import { notFoundPage } from "./pages";
+import { deadLinkPage, notFoundPage } from "./pages";
 import { sharePage, FRAME_TOKEN_SEGMENT } from "./shell";
 import { viewLimitStatus, blocksOnSuspension } from "./quota";
 import { suspendedContentPage } from "./view-limit-page";
@@ -1351,7 +1351,7 @@ app.get("*", async (c) => {
   // one. A share key (`?k=`) is still accepted, and exchanged for a per-artifact
   // cookie, for a client that keeps cookies.
   const key = await presentedKey(c, slug);
-  await logDeadLinkAttempt(c, slug, key);
+  const dead = await logDeadLinkAttempt(c, slug, key);
   const linkGrantsThis = !!key.viaLink;
 
   if (key.queryKey && key.viaLink) {
@@ -1376,6 +1376,13 @@ app.get("*", async (c) => {
   if (!art) return c.html(notFoundPage(slug, siteOrigin(c.env)), 404);
   const decision = await decideAccess(c.env, art, identity);
   if (!linkGrantsThis && !decision.allowed) {
+    // A real key for this artifact whose link expired / was revoked: say so.
+    if (dead) {
+      return c.html(deadLinkPage(slug, dead, siteOrigin(c.env)), 410, {
+        "Cache-Control": "private, no-store",
+        "X-Robots-Tag": "noindex, nofollow, noarchive",
+      });
+    }
     return c.html(notFoundPage(slug, siteOrigin(c.env)), 404);
   }
 
