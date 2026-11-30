@@ -42,7 +42,7 @@ import {
 } from "./accounts";
 import { isAccountSlugShape, isReservedAccountSlug } from "./account-slugs";
 import { firstContentHostname, isContentHost } from "./host";
-import { notFoundPage } from "./pages";
+import { deadLinkPage, notFoundPage } from "./pages";
 import { siteOrigin } from "./seo";
 import { shellPage, FRAME_TOKEN_SEGMENT } from "./shell";
 import { mintFrameToken } from "./session";
@@ -60,6 +60,7 @@ import {
   guestIdentityFor,
   linkCookie,
   linkPreviewResponse,
+  type DeadLinkState,
   logDeadLinkAttempt,
   logLinkEvent,
   logViewInBackground,
@@ -186,6 +187,21 @@ function signInRedirect(c: AppContext, slug: string): Response {
 
 function notFound(c: AppContext, slug: string): Response {
   return c.html(notFoundPage(slug, siteOrigin(c.env)), 404);
+}
+
+/**
+ * The visitor holds this artifact's real share key, but the link expired or was
+ * revoked: say so (410) instead of a 404 or a bare email gate. Only reached when
+ * `logDeadLinkAttempt` matched the key's full secret to THIS artifact.
+ */
+function deadLink(c: AppContext, slug: string, state: DeadLinkState): Response {
+  const url = new URL(c.req.url);
+  const next = url.pathname + cleanSearch(url, ["k", "raw", "ct"]);
+  const signIn = `/shared/${encodeURIComponent(slug)}?next=${encodeURIComponent(next)}`;
+  return c.html(deadLinkPage(slug, state, siteOrigin(c.env), signIn), 410, {
+    "Cache-Control": "private, no-store",
+    "X-Robots-Tag": "noindex, nofollow, noarchive",
+  });
 }
 
 /** Does this request carry a `?k=` or any link cookie? Cheap, no I/O. */
@@ -337,7 +353,13 @@ async function legacyForm(
   const rest = restSegs.join("/");
   // Before anything reveals the workspace (the canonical redirect below names
   // it) or writes on the visitor's behalf: no credential, no difference.
-  if (!(await hasAnyCredential(c, art.slug))) return anonymousAnswer(c, art.slug, rest, twoHost, next);
+  if (!(await hasAnyCredential(c, art.slug))) {
+    if (wantsShell(c) && carriesKeyMaterial(c)) {
+      const dead = await logDeadLinkAttempt(c, art.slug, await presentedKey(c, art.slug));
+      if (dead) return deadLink(c, art.slug, dead);
+    }
+    return anonymousAnswer(c, art.slug, rest, twoHost, next);
+  }
   const ws = art.account_id ? await ensureAccountPublicSlug(c.env, art.account_id) : null;
   if (!ws) return viewArtifact(c, art, null, restSegs);
 
@@ -365,7 +387,7 @@ async function viewArtifact(
   const url = new URL(c.req.url);
 
   const key = await presentedKey(c, slug);
-  await logDeadLinkAttempt(c, slug, key);
+  const dead = await logDeadLinkAttempt(c, slug, key);
 
   const preview = await linkPreviewResponse(c, slug, key);
   if (preview) return preview;
@@ -396,7 +418,9 @@ async function viewArtifact(
 
   const memberIdentity = await getIdentity(c);
   const guest = await guestIdentityFor(c, slug);
-  if (!memberIdentity && !guest && !key.viaLink) return signInRedirect(c, slug);
+  if (!memberIdentity && !guest && !key.viaLink) {
+    return dead ? deadLink(c, slug, dead) : signInRedirect(c, slug);
+  }
 
   let identity: Identity | null = memberIdentity;
   let decision = await decideAccess(c.env, art, memberIdentity);
@@ -405,7 +429,7 @@ async function viewArtifact(
     decision = await decideAccess(c.env, art, guest);
   }
   const linkGrantsThis = !!key.viaLink;
-  if (!linkGrantsThis && !decision.allowed) return notFound(c, slug);
+  if (!linkGrantsThis && !decision.allowed) return dead ? deadLink(c, slug, dead) : notFound(c, slug);
 
   // The account's monthly view allowance, and suspension (a takedown control
   // that binds even the owner; this read bypasses the ~60s cache on purpose).

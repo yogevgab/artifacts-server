@@ -554,18 +554,54 @@ function appHref(appBaseUrl: string | undefined, path: string): string {
   return appBaseUrl ? `${appBaseUrl.replace(/\/+$/, "")}${path}` : path;
 }
 
-export function notFoundPage(slug?: string, appBaseUrl?: string): string {
-  const askAccess = slug
-    ? `<div class="ask-access" data-ask-access>
-        <p class="hint">Think you should have access? Ask the owner.</p>
+function askAccessBlock(slug: string, hint: string): string {
+  return `<div class="ask-access" data-ask-access>
+        <p class="hint">${esc(hint)}</p>
         <form data-request-access="/_access-request/${esc(encodeURIComponent(slug))}">
           <label class="sr-only" for="ra-email">Your email address</label>
           <input id="ra-email" name="email" type="email" required placeholder="you@example.com" autocomplete="email">
           <button type="submit">Ask for access</button>
         </form>
         <div id="ra-msg" role="status" aria-live="polite" hidden></div>
-      </div>${REQUEST_ACCESS_SCRIPT}`
+      </div>${REQUEST_ACCESS_SCRIPT}`;
+}
+
+/**
+ * Shown, with a 410, to someone holding a share link for THIS artifact that has
+ * expired or been revoked. Unlike the 404 it does confirm the artifact exists —
+ * but only to a caller who presented the link's full secret (matched by hash in
+ * `inspectShareLink`), i.e. someone the owner already shared it with. Garbage
+ * or foreign keys still get the 404 / sign-in gate, so this is no existence
+ * oracle. "The link expired" sends the visitor back to the owner for a fresh
+ * one; "nothing here" made them assume the page was gone.
+ */
+export function deadLinkPage(
+  slug: string,
+  state: "expired" | "revoked",
+  appBaseUrl?: string,
+  signInHref?: string
+): string {
+  const headline = state === "expired" ? "This link has expired" : "This link has been turned off";
+  const lead =
+    state === "expired"
+      ? "The share link you opened was set to stop working after a while, and that time has passed. The page itself is still there — ask the person who sent it to extend the link or send you a new one."
+      : "The person who shared this page turned this link off. Ask them for a new link if you still need it.";
+  const signIn = signInHref
+    ? `<p style="margin-top:1rem">Already have access with your email? <a href="${esc(signInHref)}">Sign in</a></p>`
     : "";
+  const body = `${skipLink()}
+    <header class="top">${brandLockup(appHref(appBaseUrl, "/"))}</header>
+    <main class="empty" id="main" data-empty="link-${state}">
+      <h1>${headline}</h1>
+      <p>${lead}</p>
+      ${signIn}
+      ${askAccessBlock(slug, "Or ask the owner from here — we'll pass your email on to them.")}
+    </main>`;
+  return layout(state === "expired" ? "Link expired" : "Link turned off", body, `${BRAND_STYLE}${NOT_FOUND_STYLE}`);
+}
+
+export function notFoundPage(slug?: string, appBaseUrl?: string): string {
+  const askAccess = slug ? askAccessBlock(slug, "Think you should have access? Ask the owner.") : "";
   const body = `${skipLink()}
     <header class="top">${brandLockup(appHref(appBaseUrl, "/"))}</header>
     <main class="empty" id="main" data-empty="not-found">
